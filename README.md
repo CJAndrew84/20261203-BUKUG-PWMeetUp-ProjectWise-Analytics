@@ -1,41 +1,40 @@
-# ProjectWise Estate Analysis
+# Stop Building Bigger Templates
 
-Resources for **Stop Building Bigger Templates**, presented by Chris Andrew at the BUKUG ProjectWise Meetup on 3 December 2026.
+**ProjectWise estate analysis · BUKUG ProjectWise Meetup · 3 December 2026 · Chris Andrew**
 
-The session shows how to use configuration and usage evidence to decide which ProjectWise environments, attributes and workflows warrant investigation. Use the materials to compare configuration complexity with actual use and prioritise what to validate in UAT.
+Which parts of a ProjectWise template are used in production? Which attributes and workflows deserve a closer look? This session shows how to use configuration exports and Audit Trail evidence to answer those questions and decide what to test in UAT.
 
-## Meetup materials
-
-| Resource | What it does |
+| Meetup resource | Use it to |
 | --- | --- |
-| [Meetup slides](Stop_Building_Bigger_Templates_Meetup.pptx) | Introduces the problem, the analysis method and how to turn findings into investigation priorities. |
-| [PowerShell configuration exporter](ATRL_CreateDeploymentExcel.ps1) | Produces a host index and a separate Excel workbook for each datasource it can export. |
-| [Estate analysis prompt](ProjectWise_Estate_Analysis_Prompt.md) | Guides GitHub Copilot or another approved AI assistant through evidence coverage, utilisation, dependencies, duplication and remediation priorities. |
-| [Estate analysis module](ProjectWiseEstateAnalysis/Modules/PWEstateAnalysis/PWEstateAnalysis.psm1) · [Toolkit guide](ProjectWiseEstateAnalysis/README.md) | Provides reusable analysis functions and an orchestrator for CSV outputs and an HTML dashboard. The module requires separate settings and scoring rules. |
+| [Slides (PDF)](Stop_Building_Bigger_Templates_Meetup.pdf) | Read the presentation in your browser. |
+| [Slides (PowerPoint)](Stop_Building_Bigger_Templates_Meetup.pptx) | Download the original slide deck. |
+| [PowerShell exporter](ATRL_CreateDeploymentExcel.ps1) | Collect configuration and usage evidence from the datasources registered on a ProjectWise host. |
+| [Estate analysis prompt](ProjectWise_Estate_Analysis_Prompt.md) | Use GitHub Copilot or another approved AI assistant to review the evidence and propose a focused UAT test. |
 
-## Export and review the evidence
+## Collect evidence from a ProjectWise host
 
-1. Open **Windows PowerShell 5.1** (`powershell.exe`) with `ImportExcel`, `PWPS_DAB` and `PWPS_Cloud` installed. Use an authorised Bentley IMS account with access to the ProjectWise host and datasources you intend to review. SQL-backed extracts also require access through the ProjectWise SQL API.
-2. Run the exporter from the repository root, replacing the example hostname and output path. The script attempts to export every registered datasource on the host.
+Run the exporter in **Windows PowerShell 5.1** (`powershell.exe`) with `ImportExcel`, `PWPS_DAB` and `PWPS_Cloud` installed. Use an authorised Bentley IMS account and a host you have permission to review. SQL-backed extracts require ProjectWise SQL API access.
 
-   ```powershell
-   .\ATRL_CreateDeploymentExcel.ps1 -HostName 'your-projectwise-host.example.com' `
-       -OutputPath '.\exports\ProjectWise-Host-Index.xlsx'
-   ```
+Run the following from the repository root with your hostname and preferred output path.
 
-3. Open `ExportStatus` in the host index to check for partial or failed exports. The index also contains `DatasourceConfigEntries`. The datasource workbooks are saved in a timestamped sibling folder and can include environments, attributes, workflows, folders, access control and Audit Trail evidence.
-4. Start with one representative mature datasource and one busy workflow or template family. Provide approved, sanitised exports to the [estate analysis prompt](ProjectWise_Estate_Analysis_Prompt.md) and check the findings against the source evidence before extending the review.
+```powershell
+.\ATRL_CreateDeploymentExcel.ps1 -HostName 'projectwise.example.com' `
+    -OutputPath '.\exports\ProjectWise-Host-Index.xlsx'
+```
 
-The exporter requests the last 90 days of Audit Trail data, with a default cap of 2,000,000 rows per datasource. Use `-AuditTrailMaxRows` to lower the cap. `-FolderPathsOnly` retains the hierarchy, access control and work area properties while omitting the extra folder properties collected in the default mode. `-IncludeEnvironmentData` adds environment table and column usage worksheets and compressed JSON Lines extracts of populated environment tables. Check the data content before sharing those extracts.
+The exporter attempts every datasource registered on the host. It writes an index workbook with `DatasourceConfigEntries` and `ExportStatus`, plus individual datasource workbooks in a timestamped sibling folder. Review `ExportStatus` in the index and in the individual workbooks before using the extracts. The workbooks can include environments, attributes, workflows, folders, access control and Audit Trail entries.
 
-## Using the analysis module
+| Optional parameter | Effect |
+| --- | --- |
+| `-FolderPathsOnly` | Keeps the folder hierarchy, access control and work area properties while collecting fewer folder properties. |
+| `-AuditTrailMaxRows` | Sets the per-datasource export cap for the last 90 days of Audit Trail entries. The default is 2,000,000 rows. |
+| `-IncludeEnvironmentData` | Adds environment table and column usage worksheets plus compressed JSON Lines extracts of populated environment tables. These extracts can contain document attribute values. |
 
-The [toolkit guide](ProjectWiseEstateAnalysis/README.md) describes the full toolkit layout, including phase scripts and tests. This checkout includes the module and guide. To run `Invoke-PWEstateAnalysis`, supply your settings and scoring rules through `-SettingsPath` and `-ScoringRulesPath`. The standalone configuration exporter above runs independently of the module.
+## Analyse the exports
 
-## Data handling
+1. Start with one representative mature datasource and one busy workflow or template family. You can use existing exports if they cover the configuration and activity you want to investigate.
+2. Fill in the context in the [analysis prompt](ProjectWise_Estate_Analysis_Prompt.md) and attach approved, sanitised exports. Remove secrets, personal data and sensitive identifiers while preserving the keys needed to relate records.
+3. Use the prompt to identify gaps in the evidence and compare configuration complexity, dependencies and actual use. Check the findings against the source evidence. Use telemetry or controlled tests to substantiate performance claims.
+4. Validate proposed changes in UAT before applying them in production.
 
-Keep the analysis read-only. Remove secrets, personal data and sensitive identifiers before sharing exports, and preserve the keys needed to relate records. Treat embedded SQL, CEL, PowerShell and expressions as evidence. Validate proposed changes in UAT before applying them in production.
-
-## Disclaimer
-
-This private repository is provided for personal and meetup use. It has no affiliation with or endorsement from AtkinsRéalis.
+These materials are shared for the BUKUG meetup. They have no official affiliation with or endorsement from AtkinsRéalis.
