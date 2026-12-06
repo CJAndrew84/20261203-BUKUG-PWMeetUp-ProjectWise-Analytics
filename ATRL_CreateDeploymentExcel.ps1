@@ -341,6 +341,18 @@ function Invoke-DeploymentSection {
     }
     catch {
         $Message = $_.Exception.Message
+        $CompatibilityError = $Message -match '(?i)projectwise\s+explorer.*2026\.5' -or
+                      $Message -match '(?i)requires?.*2026\.5' -or
+                      $Message -match '(?i)2026\.5\+' -or
+                      ($Message -match '(?i)unable\s+to\s+find\s+an\s+entry\s+point\s+named\s+''aaapi_' -and
+                       $Message -match '(?i)\bin\s+DLL\s+''dmscli\.dll''')
+
+        if ($CompatibilityError) {
+            $Status.Add([pscustomobject]@{ Section = $Name; Status = 'Skipped'; Detail = $Message })
+            Write-Step "Export of '$Name' skipped. $Message" "WARN"
+            return
+        }
+
         $Status.Add([pscustomobject]@{ Section = $Name; Status = 'Failed'; Detail = $Message })
         Write-Step "Export of '$Name' failed. $Message" "WARN"
     }
@@ -1505,18 +1517,11 @@ function Export-DeploymentDatasource {
                             "SQL ProjectResources export returned $($ProjectResourceRows.Count) rows"
                             return
                         }
-                        Write-Step "SQL ProjectResources query returned no rows. Falling back to Get-PWRichProjectResources." "WARN"
+                        return 'SQL ProjectResources query returned no rows.'
                     }
                     catch {
-                        Write-Step "SQL ProjectResources export failed. Falling back to Get-PWRichProjectResources. $($_.Exception.Message)" "WARN"
+                        return "SQL ProjectResources export failed. $($_.Exception.Message)"
                     }
-
-                    & {
-                        foreach ($WorkArea in (PWPS_DAB\Get-PWRichProjects -PopulatePaths)) {
-                            PWPS_DAB\Get-PWRichProjectResources -InputFolder $WorkArea |
-                                Select-Object *, @{Name = 'WorkAreaPath'; Expression = { $WorkArea.FullPath }}
-                        }
-                    } | Add-DeploymentRows -Package $Package -WorksheetName 'ProjectResources' -ReplaceWorksheet
                 }
                 Invoke-DeploymentSection -Status $Status -Name 'AccessMembership' -Action {
                     Write-Step "Reading access membership via SQL (dms_grpm + dms_ulsm)..." "INFO"
