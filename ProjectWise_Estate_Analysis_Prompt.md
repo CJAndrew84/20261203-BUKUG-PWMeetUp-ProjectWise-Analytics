@@ -13,7 +13,8 @@ ATRL_CreateDeploymentExcel.ps1 typically provides:
 - host index workbook with DatasourceConfigEntries and ExportStatus
 - one datasource workbook per datasource
 - extraction worksheets populated from ProjectWise APIs and SQL (for example Environments, EnvironmentAttributes, Workflows, State_order, Folders, AccessControl, ProjectResources, UserLists, AuditTrail90Days)
-- optional environment table extracts when IncludeEnvironmentData is enabled (EnvironmentTables and EnvironmentColumnUsage plus compressed JSONL files)
+- optional aggregate-only environment profiles when `-IncludeEnvironmentUsage` is enabled: `EnvironmentSQLTables` (environment-to-physical-table mapping and status), `EnvironmentTableSummary` (one row per unique physical table) and `EnvironmentSQLColumnUsage` (per-column population, placeholder/default, data length and width metrics; no individual attribute records)
+- separate raw environment table extracts only when `-IncludeEnvironmentData` is explicitly enabled: legacy `EnvironmentTables` and `EnvironmentColumnUsage` plus compressed JSONL files; these may contain sensitive attribute values and are not required by the aggregate profile
 
 ATRL_CreateDeploymentExcel.ps1 does not currently produce a configuration intelligence scorecard or overall template score.
 
@@ -53,6 +54,8 @@ Help me:
 8. Identify duplicated or divergent template families.
 9. Understand what happens when configurations are exercised under workload.
 10. Distinguish theoretical configuration risk from measured operational impact.
+11. Identify evidence-backed candidates for environment and attribute rationalisation, including duplicated and unused configuration.
+12. Identify oversized text columns and columns approaching their declared width, and propose safe width review scenarios without assuming storage savings or authorising schema changes.
 
 Use the attached exports as evidence.
 
@@ -91,6 +94,14 @@ Never recommend automatic deletion of attributes, environments, dependencies, wo
 **Constraints on access, testing or service levels:**  
 [fill in]
 
+**Attribute retention, contractual/data requirements and approved width/headroom policy (including prescribed field lengths):**
+
+[fill in]
+
+**Known fixed defaults/placeholder policy, environment profiling scope and export thresholds:**
+
+[fill in or use the recorded export settings; do not invent defaults]
+
 ---
 
 ## 1. Establish what the evidence actually covers
@@ -123,7 +134,11 @@ Identify:
 - missing physical attribute column names;
 - incomplete Audit Trail logging;
 - disabled event types;
-- configuration that cannot be assessed from the supplied evidence.
+- configuration that cannot be assessed from the supplied evidence;
+- environment profiling option and section status (`Environment SQL usage` in ExportStatus), exact profiling scope, batch timestamps and thresholds;
+- missing, failed, skipped, empty or ambiguous backing-table mappings; incomplete table profiles and mismatched snapshot/configuration dates;
+- missing width metadata, unbounded/legacy types and columns excluded from attribute summaries;
+- whether fixed SQL literal defaults were included and whether datasource/attribute-specific default rules were provided.
 
 Do not infer that missing information means a configuration feature is absent.
 
@@ -151,7 +166,11 @@ Include where available:
 - WRE rules;
 - interfaces;
 - document-code definitions;
-- revision structures.
+- revision structures;
+- physical environment tables and mapped environments (distinct totals);
+- attributes with and without meaningful observed data, with no rows, and partially/fully populated;
+- bounded text columns near their capacity, at capacity, and low-peak-width review candidates;
+- counts of unknown and failed profiles separately from successful measurements.
 
 Give units, time windows and counting rules.
 
@@ -338,7 +357,7 @@ Do not assume revision slots are unnecessary without validating:
 
 ## 7. Compare configuration with utilisation
 
-Where physical environment table names and attribute column names are available, combine configuration intelligence with document-level utilisation evidence.
+Where physical environment table names and attribute column names are available, combine configuration intelligence with actual utilisation evidence at its reported grain. Prefer the aggregate-only environment profile; use individual document/version rows only when explicitly available and approved.
 
 For each attribute report where possible:
 
@@ -348,6 +367,23 @@ For each attribute report where possible:
 - population percentage;
 - recent usage/activity;
 - last identified activity where reliable evidence exists.
+
+### Interpret the integrated SQL environment profile correctly
+
+Use `EnvironmentSQLTables` to map the environment ID/name to the canonical physical table. Join to `EnvironmentTableSummary` and `EnvironmentSQLColumnUsage` on the full datasource login, TableSchema and TableName; join attributes using the physical ColumnName (not a display label or coincidentally similar name). Resolve ambiguous or case/collation-sensitive identifiers rather than silently merging them. Preserve environment IDs and source references. Handle shared backing tables explicitly; one table's population cannot be attributed to a single mapped environment without extra evidence. Deduplicate shared physical tables before any datasource/FQDN/estate total.
+
+Check `ExportStatus`, mapping Status and table Status first. A skipped or failed profile, missing row, empty table (`NoRows`), unknown column mapping or SQL API restriction is **not evidence of non-use**. The aggregates include all physical rows in each backing table, potentially including historical versions, orphan attribute records, or multiple attribute sheets. These are not necessarily unique/current documents, and may include rows to which a given attribute is not applicable. Call the denominator table rows, not documents, unless a validated join and population restriction support that claim. Record profiling timestamps; batches are not a single consistent transaction snapshot.
+
+At attribute level use:
+- Rows, PopulatedRows (meaningful under the chosen classification), NullRows, BlankRows, DashRows, LiteralDefaultRows, FixedDefaultRows, DefaultRows, NonDataRows, CoveragePercent and Usage;
+- treat DefaultRows as the sum of LiteralDefaultRows and FixedDefaultRows, not a third independent category;
+- validate Rows = PopulatedRows + NullRows + BlankRows + DashRows + DefaultRows and NonDataRows = Rows - PopulatedRows;
+- calculate coverage only for Rows > 0; validate the supplied percentage within rounding tolerance. Distinguish FullyPopulated, PartiallyPopulated, NoMeaningfulData and NoRows;
+- preserve evidence on `FixedDefaults`, `SqlLiteralDefaultIncluded` and `SqlDefaultDefinition`; literal Default, --- and whitespace are placeholder rules, not necessarily universally invalid business values. Numeric zero/false are meaningful unless specifically configured otherwise. A match with a fixed default does not establish whether a user or automation deliberately supplied it. Do not evaluate configured SQL or CEL expressions;
+- respect `ExcludedFromSummary` (ProjectWise key, identity and computed columns are still individually profiled); never propose eliminating key/system/identity/computed columns based on usage counts;
+- cross-check `PhysicalColumns`, `AttributeColumns`, `ExcludedColumns`, `ColumnsWithData`, `ColumnsWithoutData`, `ColumnsNoRows`, `ColumnsFullyPopulated`, `ColumnsPartiallyPopulated` and `MeaningfulCellPercent` in the table summary. The ColumnsContaining* categories overlap; do not add them to estimate unused attributes. Use sum of meaningful cells divided by sum of applicable measured cells for aggregate coverage, not an unweighted average of column percentages. Keep unmeasured and empty-table groups visible.
+
+If only the legacy raw `EnvironmentColumnUsage` worksheet exists, its PopulatedRows includes nonblank defaults/placeholders, and BlankRows includes nulls. Do not equate this with the newer meaningful-data classification. Do not assume width data or default counts are available. The legacy constant/varying classification is not proof of business significance. Use approved raw values only when genuinely needed and avoid returning sensitive values.
 
 Do not classify an attribute as unused solely because:
 
@@ -360,7 +396,56 @@ Do not classify an attribute as unused solely because:
 
 Actual unused configuration requires utilisation evidence and business-purpose validation.
 
-Where no document-level population information exists, classify utilisation as **unknown**.
+Where neither reliable aggregate nor document-level population evidence exists, classify utilisation as **unknown**.
+
+### 7a. Recommend environment and attribute rationalisation
+
+For each mature environment, distinguish:
+- **Retain:** meaningful population, credible business/contract requirement, active dependency or demonstrated downstream consumer.
+- **Investigate retirement:** no meaningful observed data or low mature utilisation, subject to applicable document population, historical/new-template requirements and dependency/consumer checks.
+- **Standardise/merge candidate:** equivalent purpose and compatible schema, value semantics and behaviour across template/environment variants, with evidence of actual duplication and a migration plan. Compare shared tables separately from distinct configurations; do not count a shared table as duplicate physical data.
+- **Redesign candidate:** repeated revision slots, parallel representations or derived values that may be simplified while retaining versioning, exchange and reporting obligations.
+- **Hold/unknown:** pre-deployment, archive, empty or incomplete profile, unclear business purpose, unknown dependencies or cross-datasource incompatibility.
+
+Quantify observed versus candidate counts per environment/template family; show the existing attribute/physical-column count and a conditional scenario count after validated changes. Do not promise deletion, count reductions or consolidation until validated. Identify which potential removals overlap; never double-count a column or count an entire shared table twice.
+
+Before identifying any removal/merge candidate as ready for UAT, inspect evidence for document codes and uniqueness, interfaces/views/saved searches, default/update expressions, WRE/workflows, lookup/value lists, title-block tag mappings and CAD integration, rendition and document exchange, work area properties, revision/document history, access/compliance/retention, ETL/reporting, external SQL/CEL/WSG/PowerShell/API integrations and client/contractual requirements. Where a consumer cannot be inspected, record it as unknown and require owner confirmation. Some fields are intentionally default-only, optional, conditional or required for rare events; distinguish those from redundant schema.
+
+Recommend staged deprecation with a field-to-consumer register, migration/value mapping, preservation of historic versions, rollback/backup and clear owner approval. Prefer a controlled retirement/migration of a template family via approved ProjectWise administration tooling rather than direct SQL schema changes. No automatic attribute or environment removal.
+
+### 7b. Analyse column width and length utilisation
+
+Analyse each text attribute separately. Use actual SQL profile metrics, not the ProjectWise interface DisplayLength or a general assumption about PWPS_DAB EnvironmentColumn.Size/Precision. If a ProjectWise configured width is independently available, reconcile it with SQL schema metadata before suggesting a change. For numeric columns, report SqlPrecision/SqlScale where relevant but **do not** interpret them as character capacity.
+
+Use the following fields from `EnvironmentSQLColumnUsage`:
+- ColumnType, SqlMaxLengthBytes, SqlCollation, SqlPrecision, SqlScale, DeclaredTextCapacityBytes, DeclaredWidth, WidthUnit and WidthBasis;
+- MaxAllValueLength, MinMeaningfulLength, AvgMeaningfulLength, MaxMeaningfulLength (logical SQL LEN, excluding trailing spaces);
+- MaxAllRequiredWidth, MaxMeaningfulRequiredWidth, AvgMeaningfulRequiredWidth, MaxStoredPayloadBytes;
+- AllValuePeakWidthPercent, MeaningfulPeakWidthPercent, MeaningfulAverageWidthPercent and WidthHeadroom;
+- RowsNearWidthLimit, RowsAtWidthLimit, MeaningfulRowsNearWidthLimit, NearCapacityPercent, LowUtilisationPercent and WidthReview.
+
+A declared char/varchar width is measured in **bytes**, including multibyte encodings; nchar/nvarchar width is in **UTF-16 code units** (SQL max_length bytes divided by two), not necessarily the number of displayed Unicode characters. Never divide a character count by a byte capacity. Fixed char/nchar required width trims ordinary trailing-space padding; intentional trailing spaces cannot be distinguished from padding. Variable-length required width retains trailing spaces. MaxStoredPayloadBytes includes padding; it is not allocated disk space. MAX and legacy text/ntext have no comparable finite declared width here; do not interpret the legacy SQL pointer size as capacity or calculate a width percentage for these types. Keep non-text, unbounded, all-null and rowless columns distinct.
+
+Validate finite-width comparisons using matching units:
+- All-value peak utilisation = 100 × MaxAllRequiredWidth / DeclaredWidth. Meaningful peak and average use their corresponding meaningful required widths; do not use LEN for capacity calculations.
+- Headroom = DeclaredWidth - MaxAllRequiredWidth. Near-limit count includes at-limit rows, so do not add them; threshold counts refer to all stored rows unless explicitly the meaningful-only field.
+- Retain placeholders/defaults in the all-value maximum when assessing truncation risk, even when they are not meaningful population. Compare independently to meaningful-only values.
+- Flag WidthMismatch or contradictory/missing aggregates as schema/extraction issues requiring verification, not a resize recommendation. Use the recorded thresholds (normally 90% near capacity and 50% low peak utilisation) as triage indicators, not proof that a field is wrongly sized.
+- Where possible, report all-value near/at-limit row proportions using a stated denominator (all physical rows or non-null rows); do not silently replace it with current documents. Do not infer actual truncation from a population of values exactly at the limit; check application/source values, warnings and business length requirements.
+
+Summarise per environment/table and template family using EnvironmentTableSummary fields BoundedTextAttributeColumns, UnboundedOrLegacyTextColumns, ColumnsNearWidthLimit, ColumnsAtWidthLimit, ColumnsLowPeakWidthUtilisation, BoundedTextColumnsNoMeaningfulData and ColumnsWidthMismatch; report unknowns separately. Deduplicate shared tables for estate totals and compare matching column types/units across template variants.
+
+For each width review candidate:
+- **Review reduction:** mature and representative usage, observed peak all-value width substantially below capacity, verified consumer/contractual limits, future expected growth and compatible matching environments. Distinguish "unused" from "oversized"; a blank/default-only field is not evidence for shortening it.
+- **Review expansion:** near/at capacity with real or expected longer inputs or a known standard/contract requirement; verify source lengths and existing truncation or integration failures. Near capacity alone is not proof of failure.
+- **Retain or standardise:** width justified by code standard, exchange contract, lookup values, title block, identity/revision, client/project requirement or shared template compatibility, even if typical observed values are short.
+- **Hold:** empty, unavailable, MAX/legacy, type/width mismatch, uncertain future use or dependency, insufficient scope, or ambiguity about the field's unit/semantics. Investigate appropriate data-type redesign only with specialist review.
+
+If asked for a proposed target width, state the policy/assumptions. A conditional candidate must be at least the maximum of the **observed all-value required width**, documented/expected business and exchange maxima (including lookup/default values, future document names/codes, multilingual data), and required headroom in the correct units. Honour fixed code lengths and existing interface/consumer constraints. If no policy is supplied, show an illustrative headroom scenario (for example 25% above the larger validated requirement and observed maximum, rounded up to a suitable allowed width); label it **proposed** and not a final width. Do not blindly shrink to maximum observed length or increase all near-limit fields. When prerequisites are unknown, give no definite new width, specify the missing evidence and retain the existing limit pending review.
+
+Quantify proposed width changes only in comparable units; optionally convert to declared capacity bytes and report nominal width differences separately from observed payload bytes. Do not claim reducing a varchar/nvarchar declared limit saves row storage, speeds up ProjectWise or cuts database size. Quantify such benefits only with controlled UAT and supported SQL/hosting telemetry; do not sum per-column observed maxima to infer a single observed row size.
+
+Propose approved ProjectWise schema-management changes in UAT only, with backup/restore, compatibility and migration checks. Test representative and boundary values, whitespace, Unicode/multibyte input, known longest historical/placeholder values, external integration contracts, document code/uniqueness, attributes and title blocks, exchange/rendition, metadata updates and workflows. Verify no truncation, no changed business semantics, no data loss, no new failures and rollback feasibility before a production decision.
 
 ---
 
@@ -646,6 +731,9 @@ Prioritise combinations such as:
 - high revision-history footprint;
 - repeated complexity across a template family;
 - complex configuration with low mature utilisation;
+- mature, low/no-meaningful-data attributes with verified limited business purpose and few/no consumers;
+- duplicate/divergent environments with evidence of compatible schemas/semantics and viable migration;
+- text columns with credible at/near-limit business risk, or material low-peak-width capacity after dependency/contract checks;
 - duplicated configuration across many datasources;
 - observed failures or retries;
 - measurable degradation under workload.
@@ -658,7 +746,7 @@ Explain why.
 
 ## 17. Give me a report I can act on
 
-Return the report in five sections.
+Return the report in six sections.
 
 ### Estate and coverage
 
@@ -670,7 +758,9 @@ Identify:
 - environment maturity;
 - available utilisation evidence;
 - assessment coverage;
-- material blind spots.
+- material blind spots;
+- profile coverage by mapping/table/column and explicit counting grain;
+- measured population and width metrics, thresholds, default policy, and counts of failed/skipped/rowless/unknown profiles.
 
 ### Priority findings
 
@@ -716,9 +806,23 @@ Summarise important recurring patterns including:
 - revision-history complexity;
 - low-utilisation configuration;
 - repeated template complexity;
-- duplication and divergence.
+- duplication and divergence;
+- disproportionate text column widths and at/near-limit risks under the chosen width policy.
 
 State whether each appears isolated or systemic.
+
+### Environment rationalisation and width optimisation register
+
+Give ranked, evidence-backed candidates, not automatic changes. Separate an environment/template-level consolidation scenario from attribute-level retirement and column resizing. Provide an actionable table (split into two tables if needed) with:
+
+- datasource/FQDN, tier, environment ID/name, template family, canonical schema.table and exact attribute/column where applicable;
+- maturity, table-row scope, meaningful/placeholder counts and percentage, current total attributes and conditional reduction scenario where applicable;
+- current SQL type and declared width/unit, all-value and meaningful peak width, average, recorded utilisation/headroom, near/at-limit rows, and candidate width/unit (only if supported; otherwise Hold);
+- recommended action (Retain, Investigate retirement, Standardise/merge, Redesign, Review reduction, Review expansion, Hold);
+- verified dependency/consumer and contractual constraints, missing evidence, estimated business relevance, evidence strength and precise worksheet/row references;
+- proposed prerequisites, UAT validation, owner, migration/rollback steps and confidence.
+
+Include a concise estate-level count of distinct candidates, split by action and tier/template family, with unknown/failed/rowless totals. Show nominal capacity differences only where units are comparable; do not claim storage/performance savings. Keep optional and proposed scenarios distinct from observed data.
 
 ### One UAT test to run first
 
@@ -753,6 +857,8 @@ State whether the concern primarily involves:
 - revision design;
 - duplication;
 - low utilisation;
+- excessive or inadequate column width;
+- environment/attribute consolidation or retirement;
 - configuration divergence;
 - measured runtime behaviour.
 
@@ -787,7 +893,10 @@ Throughout the assessment:
 - Separate configuration risk from measured runtime impact.
 - Separate confirmed circular dependencies from suspected ones.
 - Separate self-reference from multi-attribute feedback cycles.
-- Use attribute utilisation only where genuine document-level evidence exists.
+- Use attribute utilisation only where reliable aggregate or document-level evidence exists; label the counting grain.
+- Width pressure and unused capacity are separate from meaningful attribute population; never infer redundancy or realised performance/storage improvement from either alone.
+- Never confuse SQL byte capacity, UTF-16 code units, logical characters, interface display width and actual disk usage.
+- Protect current and historic values, configuration/consumer compatibility and rollback; no direct SQL DDL or automatic schema modification.
 - Keep unknown information explicitly unknown.
 - State assumptions.
 - Cite the exact file, worksheet/row, JSON path, event ID or time window wherever the evidence permits.
@@ -798,4 +907,4 @@ The objective is **not** to prove that ProjectWise is slow or that large environ
 
 The objective is to determine:
 
-**where configuration complexity exists -> whether that complexity is justified and actually used -> how that configuration behaves when exercised -> whether measurable operational impact exists -> where administrator investigation has the strongest evidence and greatest potential value.**
+**where configuration complexity exists -> whether that complexity and column capacity are justified and actually used -> which rationalisation and width scenarios are supported by evidence -> how those changes behave in controlled UAT -> where administrator investigation has the strongest evidence and greatest potential value.**

@@ -13,9 +13,37 @@
     Uses PopulatePaths for folder inventory and still exports the full hierarchy, access control,
     and work area properties. Omit this switch to include the additional folder properties from Slow mode.
 
+.PARAMETER IncludeEnvironmentUsage
+    Opt-in, aggregate-only SQL Server profile of every environment backing table. Adds EnvironmentSQLTables,
+    EnvironmentTableSummary and EnvironmentSQLColumnUsage (population, defaults, width and length utilisation).
+    Does not export individual environment attribute records. Requires PWPS_DAB SQL API access.
+    Schedule large estate scans outside peak usage; one aggregate query per column batch per unique table.
+
+.PARAMETER EnvironmentColumnBatchSize
+    Number of physical columns per aggregate query. Default 40; reduce if SQL API query size or server load is a concern.
+
+.PARAMETER EnvironmentNearCapacityPercent
+    Width utilisation threshold for rows/columns near their declared limit. Default 90.
+
+.PARAMETER EnvironmentLowUtilisationPercent
+    Peak width utilisation threshold for low-utilisation review candidates. Default 50; must be below the near threshold.
+
+.PARAMETER EnvironmentFixedDefaultsByDatasource
+    Optional dictionary keyed by the full login name (host:datasource). Each value is a dictionary of
+    physical schema.table -> attribute name -> known fixed default values. Defaults are not shared across datasources.
+
+.PARAMETER IncludeEnvironmentSqlLiteralDefaults
+    Also recognise simple literal SQL column constraints as default values. Does not execute SQL or CEL default expressions.
+    SQL default constraints and fixed ProjectWise defaults are different; treat matches as evidence, not proof of provenance.
+
 .PARAMETER IncludeEnvironmentData
-    Exports all rows and columns from each populated environment SQL Server table as compressed JSON Lines.
-    Adds EnvironmentTables and EnvironmentColumnUsage to each datasource workbook. Requires the ProjectWise SQL API.
+    Separate explicit opt-in: exports all rows and columns from each populated environment SQL Server table as compressed
+    JSON Lines and adds legacy EnvironmentTables and EnvironmentColumnUsage worksheets. Contains raw attribute values,
+    may be large/sensitive and requires ProjectWise SQL API access. It is not required by IncludeEnvironmentUsage.
+
+.PARAMETER TestEnvironmentUsage
+    Runs the integrated offline mock tests without a ProjectWise login or installed ProjectWise/Excel modules.
+    Example: .\ATRL_CreateDeploymentExcel.ps1 -TestEnvironmentUsage
 
 .PARAMETER AuditTrailMaxRows
     Maximum number of audit-trail rows to export per datasource for the last 90 days.
@@ -23,23 +51,50 @@
 #>
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'workflows', Justification = 'False positive from analyzer parsing; no variable named workflows is used in this script.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'lookupUsers', Justification = 'False positive from analyzer parsing; no variable named lookupUsers is used in this script.')]
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Export')]
 param(
-    [Parameter(Mandatory)]
+    [Parameter(Mandatory, ParameterSetName = 'Export')]
     [Alias('DatasourceName')]
     [ValidatePattern('^[^:\s]+(?::[^:\s]+)?$')]
     [string]$HostName,
 
-    [Parameter(Mandatory)]
+    [Parameter(Mandatory, ParameterSetName = 'Export')]
     [ValidateNotNullOrEmpty()]
     [string]$OutputPath,
 
+    [Parameter(ParameterSetName = 'Export')]
     [switch]$FolderPathsOnly,
 
+    [Parameter(ParameterSetName = 'Export')]
+    [switch]$IncludeEnvironmentUsage,
+
+    [Parameter(ParameterSetName = 'Export')]
+    [ValidateRange(1,150)]
+    [int]$EnvironmentColumnBatchSize = 40,
+
+    [Parameter(ParameterSetName = 'Export')]
+    [ValidateRange(1,100)]
+    [int]$EnvironmentNearCapacityPercent = 90,
+
+    [Parameter(ParameterSetName = 'Export')]
+    [ValidateRange(0,100)]
+    [int]$EnvironmentLowUtilisationPercent = 50,
+
+    [Parameter(ParameterSetName = 'Export')]
+    [System.Collections.IDictionary]$EnvironmentFixedDefaultsByDatasource = @{},
+
+    [Parameter(ParameterSetName = 'Export')]
+    [switch]$IncludeEnvironmentSqlLiteralDefaults,
+
+    [Parameter(ParameterSetName = 'Export')]
     [switch]$IncludeEnvironmentData,
 
+    [Parameter(ParameterSetName = 'Export')]
     [ValidateRange(1, 2000000)]
-    [int]$AuditTrailMaxRows = 2000000
+    [int]$AuditTrailMaxRows = 2000000,
+
+    [Parameter(Mandatory, ParameterSetName = 'Test')]
+    [switch]$TestEnvironmentUsage
 )
 
 # ---------------------------------------------
@@ -563,6 +618,792 @@ function Export-EnvironmentUsage {
     if ($Failed) { throw "$Failed of $($Tables.Count) tables could not be exported. See EnvironmentTables for details." }
     "$($Tables.Count) tables exported"
 }
+
+#region Environment SQL usage and width profiling (read-only)
+# All physical table rows are counted, including historical/orphan rows if present.
+# Shared tables are profiled once; environment mappings are retained separately.
+# SQL sys.columns.max_length is bytes; nvarchar/nchar capacity uses UTF-16 code units.
+# MAX/text/ntext have no finite declared width for this assessment.
+# LEN excludes trailing spaces. DATALENGTH measures payload bytes; fixed char/nchar
+# width review trims SQL space padding, while variable-width review retains it.
+# All-value width maxima include defaults/placeholders; meaningful metrics exclude them.
+# WidthReview is advisory only. No schema changes or disk savings are implied.
+# Configured default matches are not proof a value was generated by a default.
+# No SQL/CEL default expressions are executed; constant SQL defaults are opt-in.
+# Batches are separate read queries, not a single transaction snapshot.
+
+function ConvertTo-EnvUsageSqlIdentifier {
+    param([Parameter(Mandatory)][string]$Name)
+    '[' + $Name.Replace(']', ']]') + ']'
+}
+
+function ConvertTo-EnvUsageSqlLiteral {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
+    "N'" + $Value.Replace("'", "''") + "'"
+}
+
+function Invoke-EnvUsageSqlRows {
+    param([Parameter(Mandatory)][scriptblock]$Query, [Parameter(Mandatory)][string]$Sql)
+    $result = & $Query $Sql
+    if ($result -is [System.Data.DataTable]) {
+        foreach ($row in $result.Rows) { $row }
+        return
+    }
+    # The PowerShell pipeline can unwrap a DataTable into DataRows.
+    if ($null -eq $result) { throw 'SQL API returned no DataTable/result (not a confirmed empty result).' }
+    foreach ($row in @($result)) {
+        if ($row -isnot [System.Data.DataRow] -and $row -isnot [pscustomobject]) {
+            throw "Unexpected SQL result type: $($row.GetType().FullName)"
+        }
+        $row
+    }
+}
+
+function Get-EnvUsageNormalizedSql {
+    param([Parameter(Mandatory)][string]$Expression)
+    # Convert to MAX before REPLACE to avoid the 8 KB string truncation.
+    # Explicit case-insensitive collation makes marker handling independent of
+    # the column/database collation. Convert common whitespace to spaces first.
+    "LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(nvarchar(max), $Expression) COLLATE Latin1_General_100_CI_AS, NCHAR(9), N' '), NCHAR(10), N' '), NCHAR(13), N' '), NCHAR(160), N' ')))"
+}
+
+function Get-EnvUsageSqlLiteralDefault {
+    param([AllowEmptyString()][string]$Definition)
+    # Parse only literal strings and numeric constants; never paste a database
+    # default expression into executable SQL. Handles ((0)) and (N'XX').
+    $s = $Definition.Trim()
+    while ($s.StartsWith('(') -and $s.EndsWith(')')) {
+        $s = $s.Substring(1, $s.Length - 2).Trim()
+    }
+    if ($s -match "^(?:N)?'((?:[^']|'')*)'$") {
+        return [pscustomobject]@{ Recognised = $true; Value = $Matches[1].Replace("''", "'") }
+    }
+    if ($s -match '^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$') {
+        return [pscustomobject]@{ Recognised = $true; Value = $s }
+    }
+    [pscustomobject]@{ Recognised = $false; Value = $null }
+}
+
+function Get-EnvUsageTypedSqlType {
+    param($Column)
+    $type = ([string]$Column.DataType).ToLowerInvariant()
+    switch ($type) {
+        { $_ -in @('decimal','numeric') } {
+            return ('{0}({1},{2})' -f $type, [int]$Column.Precision, [int]$Column.Scale)
+        }
+        { $_ -in @('datetime2','datetimeoffset','time') } {
+            return ('{0}({1})' -f $type, [int]$Column.Scale)
+        }
+        { $_ -in @('tinyint','smallint','int','bigint','bit','money','smallmoney',
+                   'real','float','date','datetime','smalldatetime','uniqueidentifier') } {
+            return $type
+        }
+        default { return $null }
+    }
+}
+
+function New-EnvUsageBatchSql {
+    param(
+        [Parameter(Mandatory)][string]$QualifiedTable,
+        [Parameter(Mandatory)][object[]]$Columns,
+        [ValidateRange(1,100)][int]$NearCapacityPercent = 90
+    )
+
+    $inner = [System.Collections.Generic.List[string]]::new()
+    $outer = [System.Collections.Generic.List[string]]::new()
+    $outer.Add('COUNT_BIG(*) AS [TotalRows]')
+
+    foreach ($column in $Columns) {
+        $id = $column.Alias
+        $identifier = ConvertTo-EnvUsageSqlIdentifier $column.ColumnName
+        $ref = "v.[$id]"
+        $raw = "src.$identifier"
+        $value = $raw
+        $meaningful = "$ref IS NOT NULL"
+        if ($column.IsText) {
+            $value = Get-EnvUsageNormalizedSql $value
+            $meaningful += " AND $ref NOT IN (N'', N'---', N'Default')"
+            # Measure the original data, not the trimmed placeholder-test value.
+            # LEN ignores trailing spaces. Raw payload bytes are separate.
+            $payload = "DATALENGTH($raw)"
+            if ($column.DataType -in @('char','nchar')) {
+                $payload = "DATALENGTH(RTRIM($raw))"
+            }
+            $width = if ($column.DataType -in @('nchar','nvarchar','ntext')) {
+                "($payload / 2)"
+            } else { $payload }
+            $inner.Add("LEN(CONVERT(nvarchar(max), $raw)) AS [LC$id]")
+            $inner.Add("CONVERT(bigint, $width) AS [WC$id]")
+            $inner.Add("CONVERT(bigint, DATALENGTH($raw)) AS [SC$id]")
+        }
+        $inner.Add("$value AS [$id]")
+        $outer.Add("COUNT_BIG(CASE WHEN $ref IS NULL THEN 1 END) AS [N$id]")
+
+        if ($column.IsText) {
+            $outer.Add("COUNT_BIG(CASE WHEN $ref = N'' THEN 1 END) AS [B$id]")
+            $outer.Add("COUNT_BIG(CASE WHEN $ref = N'---' THEN 1 END) AS [H$id]")
+            $outer.Add("COUNT_BIG(CASE WHEN $ref = N'Default' THEN 1 END) AS [D$id]")
+        }
+
+        if ($column.FixedDefaults.Count -gt 0) {
+            $predicates = [System.Collections.Generic.List[string]]::new()
+            $invalid = [System.Collections.Generic.List[string]]::new()
+            foreach ($fixed in $column.FixedDefaults) {
+                $literal = ConvertTo-EnvUsageSqlLiteral ([string]$fixed)
+                if ($column.IsText) {
+                    $literal = Get-EnvUsageNormalizedSql $literal
+                    $predicates.Add("$ref = $literal")
+                }
+                else {
+                    # Types are generated only from an allowlist and SQL catalog
+                    # precision/scale. Convert a quoted value; never execute it.
+                    $nativeType = Get-EnvUsageTypedSqlType $column
+                    if (-not $nativeType) {
+                        throw "Fixed-default comparison not supported for '$($column.ColumnName)' ($($column.DataType))."
+                    }
+                    $converted = "TRY_CONVERT($nativeType, $literal, 126)"
+                    $predicates.Add("$ref = $converted")
+                    $invalid.Add("$converted IS NULL")
+                }
+            }
+            $match = '(' + ($predicates -join ' OR ') + ')'
+            # Enforce mutually exclusive categories: NULL > blank > --- >
+            # literal Default > configured/SQL constant default > data.
+            if ($column.IsText) { $match = "$ref NOT IN (N'', N'---', N'Default') AND $match" }
+            $outer.Add("COUNT_BIG(CASE WHEN $match THEN 1 END) AS [F$id]")
+            if ($column.IsText) { $meaningful += " AND NOT ($match)" }
+            if ($invalid.Count -gt 0) {
+                # A constant validation expression also works for empty tables.
+                $outer.Add("CASE WHEN $($invalid -join ' OR ') THEN 1 ELSE 0 END AS [X$id]")
+            }
+        }
+
+        if ($column.IsText) {
+            $lenRef = "v.[LC$id]"
+            $widthRef = "v.[WC$id]"
+            $storedRef = "v.[SC$id]"
+            # All-value maxima retain placeholders/defaults and trailing
+            # spaces in variable-width payloads for safe width review.
+            $outer.Add("MAX($lenRef) AS [AL$id]")
+            $outer.Add("MAX($widthRef) AS [AW$id]")
+            $outer.Add("MAX($storedRef) AS [SB$id]")
+            $outer.Add("MIN(CASE WHEN $meaningful THEN $lenRef END) AS [ML$id]")
+            $outer.Add("AVG(CONVERT(decimal(28,4), CASE WHEN $meaningful THEN $lenRef END)) AS [VL$id]")
+            $outer.Add("MAX(CASE WHEN $meaningful THEN $lenRef END) AS [XL$id]")
+            $outer.Add("MAX(CASE WHEN $meaningful THEN $widthRef END) AS [XW$id]")
+            $outer.Add("AVG(CONVERT(decimal(28,4), CASE WHEN $meaningful THEN $widthRef END)) AS [VW$id]")
+            if ($null -ne $column.DeclaredWidth) {
+                $capacity = [int]$column.DeclaredWidth
+                $near = [int][math]::Ceiling($capacity * $NearCapacityPercent / 100.0)
+                $outer.Add("COUNT_BIG(CASE WHEN $widthRef >= $near THEN 1 END) AS [NW$id]")
+                $outer.Add("COUNT_BIG(CASE WHEN $widthRef >= $capacity THEN 1 END) AS [FW$id]")
+                $outer.Add("COUNT_BIG(CASE WHEN $meaningful AND $widthRef >= $near THEN 1 END) AS [NM$id]")
+            }
+        }
+    }
+    return "SELECT`r`n    " + ($outer -join ",`r`n    ") +
+           "`r`nFROM (`r`n  SELECT`r`n    " + ($inner -join ",`r`n    ") +
+           "`r`n  FROM $QualifiedTable AS src`r`n) AS v"
+}
+
+function ConvertTo-EnvUsageBoolean {
+    param($Value)
+    switch -Regex ([string]$Value) {
+        '^(1|true)$' { return $true }
+        '^(0|false)$' { return $false }
+        default { throw "Invalid Boolean SQL metadata value '$Value'." }
+    }
+}
+
+function Get-EnvUsageMetric {
+    param($Row, [string]$Name)
+    $value = if ($Row -is [System.Data.DataRow]) {
+        if (-not $Row.Table.Columns.Contains($Name)) { throw "Missing aggregate: $Name" }
+        $Row[$Name]
+    } else {
+        if (-not $Row.PSObject.Properties[$Name]) { throw "Missing aggregate: $Name" }
+        $Row.$Name
+    }
+    if ($null -eq $value -or $value -is [DBNull]) { return $null }
+    $number = [decimal]$value
+    if ($number -lt 0) { throw "Invalid negative aggregate: $Name" }
+    return $number
+}
+
+function Get-EnvUsageCount {
+    param($Row, [string]$Name)
+    $number = Get-EnvUsageMetric $Row $Name
+    if ($null -eq $number) { throw "NULL aggregate: $Name" }
+    if ($number -ne [math]::Truncate($number)) { throw "Invalid fractional count: $Name" }
+    return [long]$number
+}
+
+function Get-DeploymentEnvironmentSqlUsage {
+    [CmdletBinding()]
+    param(
+        [string]$Datasource = '',
+        [ValidateRange(1, 150)][int]$ColumnBatchSize = 40,
+        [ValidateRange(1,100)][int]$NearCapacityPercent = 90,
+        [ValidateRange(0,100)][int]$LowUtilisationPercent = 50,
+        [System.Collections.IDictionary]$FixedDefaultsByTable = @{},
+        [switch]$IncludeSqlLiteralDefaults,
+        [scriptblock]$Query = {
+            param($Sql)
+            $table = PWPS_DAB\Select-PWSQLDataTable -SQLSelectStatement $Sql -ErrorAction Stop
+            if ($table -is [System.Data.DataTable]) { return ,$table }
+            $table
+        }
+    )
+    $ErrorActionPreference = 'Stop'
+    if ($LowUtilisationPercent -ge $NearCapacityPercent) {
+        throw 'LowUtilisationPercent must be less than NearCapacityPercent.'
+    }
+    $start = [datetime]::UtcNow
+    $coverage = [System.Collections.Generic.List[object]]::new()
+    $summaries = [System.Collections.Generic.List[object]]::new()
+    $mappings = [System.Collections.Generic.List[object]]::new()
+    $failures = [System.Collections.Generic.List[object]]::new()
+    $tableCache = [System.Collections.Generic.Dictionary[string,object]]::new([System.StringComparer]::Ordinal)
+    $resolvedCache = [System.Collections.Generic.Dictionary[string,object]]::new([System.StringComparer]::Ordinal)
+    $keyNames = @('o_projectno','o_itemno','o_attrno')
+
+    # Same authoritative ProjectWise environment-to-table join as the meetup script.
+    $environments = @(Invoke-EnvUsageSqlRows -Query $Query -Sql @'
+SELECT e.o_envno AS EnvironmentId, e.o_envname AS EnvironmentName,
+       t.o_tabno AS TableId, t.o_tabname AS TableName
+FROM dms_env e
+LEFT JOIN dms_tabs t ON e.o_tabno = t.o_tabno
+ORDER BY e.o_envno
+'@)
+
+    if ($environments.Count -eq 0) {
+        Write-Verbose 'No environment mappings were returned by SQL discovery.'
+    }
+    foreach ($environment in $environments) {
+        $registeredTable = [string]$environment.TableName
+        $envName = [string]$environment.EnvironmentName
+        $map = [ordered]@{
+            Datasource = $Datasource; EnvironmentId = $environment.EnvironmentId
+            Environment = $envName; TableId = $environment.TableId
+            RegisteredTable = $registeredTable; TableSchema = ''; TableName = ''
+            Rows = $null; Status = 'Failed'; Detail = ''
+        }
+
+        try {
+            if ([string]::IsNullOrWhiteSpace($registeredTable)) {
+                throw 'No backing table registered for this environment.'
+            }
+
+            if ($resolvedCache.ContainsKey($registeredTable)) {
+                $resolved = $resolvedCache[$registeredTable]
+            } else {
+                # Resolve actual table/schema from sys catalogs, rather than
+                # assuming dbo or inferring the name from the environment.
+                # Exact registered name takes precedence; schema-qualified
+                # names are accepted if no exact physical table name exists.
+                $nameLiteral = ConvertTo-EnvUsageSqlLiteral $registeredTable
+                $resolveSql = @"
+SELECT s.name AS TableSchema, t.name AS TableName, t.object_id AS ObjectId,
+       CASE WHEN t.name = $nameLiteral THEN 0 ELSE 1 END AS MatchPriority
+FROM sys.tables t
+INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+WHERE t.name = $nameLiteral
+   OR (s.name + N'.' + t.name) = $nameLiteral
+"@
+                $candidates = @(Invoke-EnvUsageSqlRows -Query $Query -Sql $resolveSql)
+                if ($candidates.Count -eq 0) { throw 'Registered backing table not visible in SQL metadata.' }
+                $bestPriority = ($candidates | ForEach-Object { [int]$_.MatchPriority } | Measure-Object -Minimum).Minimum
+                $best = @($candidates | Where-Object { [int]$_.MatchPriority -eq $bestPriority })
+                if ($best.Count -ne 1) { throw 'Ambiguous table name across SQL schemas; cannot safely choose a table.' }
+                $resolved = $best[0]
+                $resolvedCache.Add($registeredTable, $resolved)
+            }
+
+            $schema = [string]$resolved.TableSchema
+            $table = [string]$resolved.TableName
+            $objectId = [int]$resolved.ObjectId
+            $qualified = (ConvertTo-EnvUsageSqlIdentifier $schema) + '.' + (ConvertTo-EnvUsageSqlIdentifier $table)
+            $cacheKey = [string]$objectId
+            $map.TableSchema = $schema
+            $map.TableName = $table
+
+            if (-not $tableCache.ContainsKey($cacheKey)) {
+                $tableStart = [datetime]::UtcNow
+                $tableResult = [pscustomobject]@{ Status = 'Failed'; Rows = $null; Detail = '' }
+                $tableCache.Add($cacheKey, $tableResult)
+                try {
+                    Write-Verbose "Profiling $Datasource / $qualified ..."
+                    $metadataSql = @"
+SELECT c.column_id AS ColumnId, c.name AS ColumnName,
+       COALESCE(TYPE_NAME(c.system_type_id), ty.name) AS DataType,
+       c.precision AS [Precision], c.scale AS [Scale],
+       c.max_length AS SqlMaxLengthBytes, c.collation_name AS SqlCollation,
+       c.is_nullable AS IsNullable, c.is_identity AS IsIdentity,
+       c.is_computed AS IsComputed,
+       OBJECT_DEFINITION(c.default_object_id) AS SqlDefaultDefinition
+FROM sys.columns c
+INNER JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+WHERE c.object_id = $objectId
+ORDER BY c.column_id
+"@
+                    $metadata = @(Invoke-EnvUsageSqlRows -Query $Query -Sql $metadataSql)
+                    if ($metadata.Count -eq 0) { throw 'No column schema returned.' }
+                    $columns = [System.Collections.Generic.List[object]]::new()
+                    $defaultsKey = "$schema.$table"
+                    $tableDefaults = @{}
+                    if ($FixedDefaultsByTable.Contains($defaultsKey)) {
+                        $tableDefaults = $FixedDefaultsByTable[$defaultsKey]
+                        if ($tableDefaults -isnot [System.Collections.IDictionary]) {
+                            throw "Expected a column-to-values dictionary for $defaultsKey."
+                        }
+                        foreach ($name in $tableDefaults.Keys) {
+                            if ([string]$name -notin @($metadata | ForEach-Object { [string]$_.ColumnName })) {
+                                throw "Unknown configured default column '$name' in $defaultsKey."
+                            }
+                        }
+                    }
+
+                    foreach ($meta in $metadata) {
+                        $name = [string]$meta.ColumnName
+                        $type = ([string]$meta.DataType).ToLowerInvariant()
+                        $isText = $type -in @('char','varchar','nchar','nvarchar','text','ntext')
+                        if ($null -eq $meta.SqlMaxLengthBytes -or $meta.SqlMaxLengthBytes -is [DBNull]) {
+                            throw "Missing SQL max_length for '$name'."
+                        }
+                        $catalogBytes = [int]$meta.SqlMaxLengthBytes
+                        $declaredWidth = $null; $declaredTextBytes = $null
+                        $widthUnit = $null; $widthBasis = $null
+                        if ($isText) {
+                            $isUnicode = $type -in @('nchar','nvarchar','ntext')
+                            $widthUnit = if ($isUnicode) { 'UTF16CodeUnits' } else { 'Bytes' }
+                            $widthBasis = if ($type -in @('char','nchar')) { 'FixedPaddingTrimmed' } else { 'StoredPayload' }
+                            if ($type -in @('char','varchar','nchar','nvarchar') -and $catalogBytes -gt 0) {
+                                $declaredTextBytes = $catalogBytes
+                                $declaredWidth = if ($isUnicode) { [int]($catalogBytes / 2) } else { $catalogBytes }
+                            }
+                        }
+                        $definition = [string]$meta.SqlDefaultDefinition
+                        $fixed = [System.Collections.Generic.List[string]]::new()
+                        if ($tableDefaults.Contains($name)) {
+                            foreach ($item in @($tableDefaults[$name])) {
+                                if ($null -ne $item -and $item -isnot [DBNull]) { $fixed.Add([string]$item) }
+                            }
+                        }
+                        $literal = Get-EnvUsageSqlLiteralDefault -Definition $definition
+                        $sqlDefaultIncluded = $false
+                        if ($IncludeSqlLiteralDefaults -and $literal.Recognised) {
+                            # Unsupported types still report their constraint;
+                            # do not attempt implicit conversions of LOB/UDT values.
+                            if ($isText -or (Get-EnvUsageTypedSqlType $meta)) {
+                                if ($literal.Value -notin $fixed) { $fixed.Add([string]$literal.Value) }
+                                $sqlDefaultIncluded = $true
+                            }
+                        }
+                        $columns.Add([pscustomobject]@{
+                            Alias = ('C{0:D4}' -f $columns.Count)
+                            ColumnId = [int]$meta.ColumnId; ColumnName = $name
+                            DataType = $type; Precision = [int]$meta.Precision; Scale = [int]$meta.Scale
+                            SqlMaxLengthBytes = $catalogBytes; SqlCollation = [string]$meta.SqlCollation
+                            DeclaredTextBytes = $declaredTextBytes; DeclaredWidth = $declaredWidth
+                            WidthUnit = $widthUnit; WidthBasis = $widthBasis
+                            IsText = $isText; ProjectWiseKey = ($name -in $keyNames)
+                            IsIdentity = (ConvertTo-EnvUsageBoolean $meta.IsIdentity); IsComputed = (ConvertTo-EnvUsageBoolean $meta.IsComputed)
+                            IsNullable = (ConvertTo-EnvUsageBoolean $meta.IsNullable)
+                            SqlDefaultDefinition = $definition
+                            SqlLiteralDefaultIncluded = $sqlDefaultIncluded
+                            FixedDefaults = $fixed.ToArray()
+                        })
+                    }
+
+                    $tableRows = $null
+                    $tableCoverage = [System.Collections.Generic.List[object]]::new()
+                    $batchCount = [int][math]::Ceiling($columns.Count / [double]$ColumnBatchSize)
+                    for ($offset = 0; $offset -lt $columns.Count; $offset += $ColumnBatchSize) {
+                        $end = [math]::Min($offset + $ColumnBatchSize - 1, $columns.Count - 1)
+                        $batch = $columns.GetRange($offset, $end - $offset + 1).ToArray()
+                        $batchNo = [int]($offset / $ColumnBatchSize) + 1
+                        Write-Progress -Activity "SQL environment usage: $Datasource / $qualified" -Status "Batch $batchNo of $batchCount ($($columns.Count) columns)" -PercentComplete (100 * $offset / $columns.Count)
+                        $sql = New-EnvUsageBatchSql -QualifiedTable $qualified -Columns $batch -NearCapacityPercent $NearCapacityPercent
+                        Write-Verbose "SQL batch $batchNo/${batchCount}: $($sql.Length) characters"
+                        $aggregate = @(Invoke-EnvUsageSqlRows -Query $Query -Sql $sql)
+                        if ($aggregate.Count -ne 1) { throw 'Expected exactly one aggregate result row.' }
+                        $row = $aggregate[0]
+                        $rows = Get-EnvUsageCount $row 'TotalRows'
+                        if ($null -eq $tableRows) { $tableRows = $rows }
+                        elseif ($rows -ne $tableRows) { throw 'Table row count changed between batches; rerun when the datasource is quiet.' }
+
+                        foreach ($column in $batch) {
+                            $id = $column.Alias
+                            $nulls = Get-EnvUsageCount $row "N$id"
+                            $blank = [long]0; $dashes = [long]0; $literalDefault = [long]0; $fixedDefault = [long]0
+                            if ($column.IsText) {
+                                $blank = Get-EnvUsageCount $row "B$id"
+                                $dashes = Get-EnvUsageCount $row "H$id"
+                                $literalDefault = Get-EnvUsageCount $row "D$id"
+                            }
+                            if ($column.FixedDefaults.Count -gt 0) {
+                                $fixedDefault = Get-EnvUsageCount $row "F$id"
+                                if (-not $column.IsText -and (Get-EnvUsageCount $row "X$id") -ne 0) {
+                                    throw "Invalid fixed default for '$($column.ColumnName)' ($($column.DataType))."
+                                }
+                            }
+                            $defaultRows = $literalDefault + $fixedDefault
+                            $nonData = $nulls + $blank + $dashes + $defaultRows
+                            if ($nonData -gt $rows) { throw "Counts do not reconcile for $($column.ColumnName)." }
+                            $data = $rows - $nonData
+                            $usage = if ($rows -eq 0) { 'NoRows' }
+                                elseif ($data -eq 0) { 'NoMeaningfulData' }
+                                elseif ($data -eq $rows) { 'FullyPopulated' }
+                                else { 'PartiallyPopulated' }
+                            $pct = if ($rows -gt 0) { [math]::Round(100.0 * $data / $rows, 2) } else { $null }
+                            $allLength = $null; $allWidth = $null; $storedBytes = $null
+                            $minLength = $null; $avgLength = $null; $maxLength = $null
+                            $maxWidth = $null; $avgWidth = $null
+                            $peakPct = $null; $meaningfulPeakPct = $null; $avgPct = $null
+                            $headroom = $null; $nearRows = $null; $fullRows = $null; $nearMeaningfulRows = $null
+                            $widthReview = 'NotText'
+                            if ($column.IsText) {
+                                $allLength = Get-EnvUsageMetric $row "AL$id"
+                                $allWidth = Get-EnvUsageMetric $row "AW$id"
+                                $storedBytes = Get-EnvUsageMetric $row "SB$id"
+                                $minLength = Get-EnvUsageMetric $row "ML$id"
+                                $avgLength = Get-EnvUsageMetric $row "VL$id"
+                                $maxLength = Get-EnvUsageMetric $row "XL$id"
+                                $maxWidth = Get-EnvUsageMetric $row "XW$id"
+                                $avgWidth = Get-EnvUsageMetric $row "VW$id"
+                                if ($data -gt 0 -and ($null -eq $maxLength -or $null -eq $maxWidth -or
+                                    $null -eq $minLength -or $null -eq $avgLength -or $null -eq $avgWidth)) {
+                                    throw "Missing meaningful length statistics for $($column.ColumnName)."
+                                }
+                                if ($data -eq 0 -and ($null -ne $maxLength -or $null -ne $maxWidth -or
+                                    $null -ne $minLength -or $null -ne $avgLength -or $null -ne $avgWidth)) {
+                                    throw "Unexpected meaningful length statistics for $($column.ColumnName)."
+                                }
+                                if (($rows -gt $nulls) -and ($null -eq $allLength -or $null -eq $allWidth -or $null -eq $storedBytes)) {
+                                    throw "Missing all-value length statistics for $($column.ColumnName)."
+                                }
+                                if ($null -ne $maxWidth -and $maxWidth -gt $allWidth) {
+                                    throw "Meaningful width exceeds all-value width for $($column.ColumnName)."
+                                }
+                                if ($null -eq $column.DeclaredWidth) {
+                                    $widthReview = 'UnboundedOrLegacyText'
+                                } else {
+                                    $capacity = [decimal]$column.DeclaredWidth
+                                    $nearRows = Get-EnvUsageCount $row "NW$id"
+                                    $fullRows = Get-EnvUsageCount $row "FW$id"
+                                    $nearMeaningfulRows = Get-EnvUsageCount $row "NM$id"
+                                    if ($fullRows -gt $nearRows -or $nearRows -gt ($rows - $nulls) -or
+                                        $nearMeaningfulRows -gt $data -or $nearMeaningfulRows -gt $nearRows) {
+                                        throw "Width threshold counts do not reconcile for $($column.ColumnName)."
+                                    }
+                                    if ($null -ne $allWidth) {
+                                        $peakPct = [math]::Round(100 * $allWidth / $capacity, 2)
+                                        $headroom = $capacity - $allWidth
+                                    }
+                                    if ($null -ne $maxWidth) { $meaningfulPeakPct = [math]::Round(100 * $maxWidth / $capacity, 2) }
+                                    if ($null -ne $avgWidth) { $avgPct = [math]::Round(100 * $avgWidth / $capacity, 2) }
+                                    $widthReview = if ($rows -eq 0) { 'NoRows' }
+                                        elseif ($null -eq $allWidth) { 'AllNull' }
+                                        elseif ($allWidth -gt $capacity) { 'WidthMismatch' }
+                                        elseif ($allWidth * 100 -ge $capacity * $NearCapacityPercent) { 'NearLimit' }
+                                        elseif ($data -eq 0) { 'NoMeaningfulData' }
+                                        elseif ($allWidth * 100 -le $capacity * $LowUtilisationPercent) { 'LowPeakUtilisation' }
+                                        else { 'WithinReviewThresholds' }
+                                }
+                            }
+                            $tableCoverage.Add([pscustomobject][ordered]@{
+                                Datasource = $Datasource; TableSchema = $schema; TableName = $table
+                                ColumnId = $column.ColumnId; ColumnName = $column.ColumnName; ColumnType = $column.DataType
+                                ProjectWiseKey = $column.ProjectWiseKey
+                                IsIdentity = $column.IsIdentity; IsComputed = $column.IsComputed; IsNullable = $column.IsNullable
+                                ExcludedFromSummary = ($column.ProjectWiseKey -or $column.IsIdentity -or $column.IsComputed)
+                                Rows = $rows; PopulatedRows = $data; NullRows = $nulls
+                                BlankRows = $blank; DashRows = $dashes
+                                LiteralDefaultRows = $literalDefault; FixedDefaultRows = $fixedDefault
+                                DefaultRows = $defaultRows; NonDataRows = $nonData; CoveragePercent = $pct
+                                Usage = $usage; SqlDefaultDefinition = $column.SqlDefaultDefinition
+                                SqlLiteralDefaultIncluded = $column.SqlLiteralDefaultIncluded
+                                FixedDefaults = ($column.FixedDefaults -join ' | ')
+                                SqlMaxLengthBytes = $column.SqlMaxLengthBytes; SqlCollation = $column.SqlCollation
+                                SqlPrecision = $column.Precision; SqlScale = $column.Scale
+                                DeclaredTextCapacityBytes = $column.DeclaredTextBytes
+                                DeclaredWidth = $column.DeclaredWidth; WidthUnit = $column.WidthUnit
+                                WidthBasis = $column.WidthBasis
+                                MaxAllValueLength = $allLength; MaxAllRequiredWidth = $allWidth; MaxStoredPayloadBytes = $storedBytes
+                                MinMeaningfulLength = $minLength; AvgMeaningfulLength = $avgLength; MaxMeaningfulLength = $maxLength
+                                MaxMeaningfulRequiredWidth = $maxWidth; AvgMeaningfulRequiredWidth = $avgWidth
+                                AllValuePeakWidthPercent = $peakPct; MeaningfulPeakWidthPercent = $meaningfulPeakPct
+                                MeaningfulAverageWidthPercent = $avgPct; WidthHeadroom = $headroom
+                                RowsNearWidthLimit = $nearRows; RowsAtWidthLimit = $fullRows
+                                MeaningfulRowsNearWidthLimit = $nearMeaningfulRows
+                                NearCapacityPercent = $NearCapacityPercent; LowUtilisationPercent = $LowUtilisationPercent
+                                WidthReview = $widthReview
+                            })
+                        }
+                    }
+                    if ($tableCoverage.Count -ne $columns.Count) { throw 'Not all discovered columns were profiled.' }
+
+                    $attributes = @($tableCoverage | Where-Object { -not $_.ExcludedFromSummary })
+                    $withData = @($attributes | Where-Object { $_.PopulatedRows -gt 0 }).Count
+                    $withoutData = @($attributes | Where-Object Usage -eq 'NoMeaningfulData').Count
+                    $noRows = @($attributes | Where-Object Usage -eq 'NoRows').Count
+                    $fully = @($attributes | Where-Object Usage -eq 'FullyPopulated').Count
+                    $partial = @($attributes | Where-Object Usage -eq 'PartiallyPopulated').Count
+                    $cells = [decimal]$tableRows * [decimal]$attributes.Count
+                    $dataCells = [decimal]0
+                    foreach ($a in $attributes) { $dataCells += [decimal]$a.PopulatedRows }
+                    $attributePct = if ($cells -gt 0) { [math]::Round(100 * $dataCells / $cells, 2) } else { $null }
+                    $bounded = @($attributes | Where-Object { $null -ne $_.DeclaredWidth })
+                    $summary = [pscustomobject][ordered]@{
+                        Datasource = $Datasource; TableSchema = $schema; TableName = $table
+                        Status = 'Complete'; Rows = $tableRows; PhysicalColumns = $columns.Count
+                        ExcludedColumns = $columns.Count - $attributes.Count; AttributeColumns = $attributes.Count
+                        ColumnsWithData = $withData; ColumnsWithoutData = $withoutData; ColumnsNoRows = $noRows
+                        ColumnsFullyPopulated = $fully; ColumnsPartiallyPopulated = $partial
+                        ColumnsContainingNull = @($attributes | Where-Object { $_.NullRows -gt 0 }).Count
+                        ColumnsContainingBlank = @($attributes | Where-Object { $_.BlankRows -gt 0 }).Count
+                        ColumnsContainingDefault = @($attributes | Where-Object { $_.DefaultRows -gt 0 }).Count
+                        ColumnsContainingDashes = @($attributes | Where-Object { $_.DashRows -gt 0 }).Count
+                        AttributeCells = $cells; MeaningfulCells = $dataCells
+                        NonDataCells = $cells - $dataCells; MeaningfulCellPercent = $attributePct
+                        BoundedTextAttributeColumns = $bounded.Count
+                        UnboundedOrLegacyTextColumns = @($attributes | Where-Object WidthReview -eq 'UnboundedOrLegacyText').Count
+                        ColumnsNearWidthLimit = @($bounded | Where-Object WidthReview -eq 'NearLimit').Count
+                        ColumnsAtWidthLimit = @($bounded | Where-Object { $_.RowsAtWidthLimit -gt 0 }).Count
+                        ColumnsLowPeakWidthUtilisation = @($bounded | Where-Object WidthReview -eq 'LowPeakUtilisation').Count
+                        BoundedTextColumnsNoMeaningfulData = @($bounded | Where-Object Usage -eq 'NoMeaningfulData').Count
+                        ColumnsWidthMismatch = @($bounded | Where-Object WidthReview -eq 'WidthMismatch').Count
+                        NearCapacityPercent = $NearCapacityPercent; LowUtilisationPercent = $LowUtilisationPercent
+                        Batches = $batchCount; StartedUtc = $tableStart.ToString('o')
+                        FinishedUtc = [datetime]::UtcNow.ToString('o'); Detail = ''
+                    }
+                    foreach ($entry in $tableCoverage) { $coverage.Add($entry) }
+                    $summaries.Add($summary)
+                    $tableResult.Rows = $tableRows
+                    $tableResult.Status = 'Complete'
+                }
+                catch {
+                    $tableResult.Detail = $_.Exception.Message
+                    $summaries.Add([pscustomobject][ordered]@{
+                        Datasource = $Datasource; TableSchema = $schema; TableName = $table
+                        Status = 'Failed'; Rows = $null; Detail = $tableResult.Detail
+                        StartedUtc = $tableStart.ToString('o'); FinishedUtc = [datetime]::UtcNow.ToString('o')
+                    })
+                    Write-Warning "Environment table $qualified failed: $($tableResult.Detail)"
+                }
+                finally {
+                    Write-Progress -Activity "SQL environment usage: $Datasource / $qualified" -Completed
+                }
+            }
+
+            $tableResult = $tableCache[$cacheKey]
+            $map.Rows = $tableResult.Rows
+            $map.Status = $tableResult.Status
+            $map.Detail = $tableResult.Detail
+        }
+        catch {
+            $map.Detail = $_.Exception.Message
+            Write-Warning "Environment '$envName' failed: $($map.Detail)"
+        }
+        $mapping = [pscustomobject]$map
+        $mappings.Add($mapping)
+        if ($mapping.Status -ne 'Complete') { $failures.Add($mapping) }
+    }
+
+    [pscustomobject]@{
+        Datasource = $Datasource; StartedUtc = $start; FinishedUtc = [datetime]::UtcNow
+        EnvironmentTables = $mappings.ToArray()
+        TableSummary = $summaries.ToArray()
+        ColumnUsage = $coverage.ToArray()
+        Failures = $failures.ToArray()
+    }
+}
+
+function Export-DeploymentEnvironmentSqlUsage {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Package,
+        [string]$Datasource = '',
+        [ValidateRange(1, 150)][int]$ColumnBatchSize = 40,
+        [ValidateRange(1,100)][int]$NearCapacityPercent = 90,
+        [ValidateRange(0,100)][int]$LowUtilisationPercent = 50,
+        [System.Collections.IDictionary]$FixedDefaultsByTable = @{},
+        [switch]$IncludeSqlLiteralDefaults
+    )
+    # Uses the existing workbook helper, including its Excel row limit handling.
+    $usage = Get-DeploymentEnvironmentSqlUsage -Datasource $Datasource `
+        -ColumnBatchSize $ColumnBatchSize -FixedDefaultsByTable $FixedDefaultsByTable `
+        -NearCapacityPercent $NearCapacityPercent -LowUtilisationPercent $LowUtilisationPercent `
+        -IncludeSqlLiteralDefaults:$IncludeSqlLiteralDefaults -Verbose:($VerbosePreference -eq 'Continue')
+
+    $null = $usage.EnvironmentTables | Add-DeploymentRows -Package $Package -WorksheetName 'EnvironmentSQLTables' -ReplaceWorksheet
+    $null = $usage.TableSummary | Add-DeploymentRows -Package $Package -WorksheetName 'EnvironmentTableSummary' -ReplaceWorksheet
+    $null = $usage.ColumnUsage | Add-DeploymentRows -Package $Package -WorksheetName 'EnvironmentSQLColumnUsage' -ReplaceWorksheet
+    if ($usage.Failures.Count -gt 0) {
+        throw "$($usage.Failures.Count) environment mappings failed; see EnvironmentSQLTables for details. Completed tables have been retained."
+    }
+    "$($usage.EnvironmentTables.Count) environment mappings; $($usage.TableSummary.Count) unique SQL tables; $($usage.ColumnUsage.Count) physical columns profiled. Scope: all physical table rows; aggregate only."
+}
+
+function Test-DeploymentEnvironmentSqlUsage {
+    <#
+    .SYNOPSIS
+    Offline mock test; no ProjectWise login or live SQL execution required.
+    Tests batching, special identifier escaping, reconciliation, rowless
+    tables, shared table deduplication and a failed mapping.
+    #>
+    [CmdletBinding()]
+    param()
+
+    $calls = [System.Collections.Generic.List[string]]::new()
+    $query = {
+        param($sql)
+        $calls.Add($sql)
+        if ($sql -match 'FROM dms_env e') {
+            [pscustomobject]@{ EnvironmentId = 1; EnvironmentName = 'Example'; TableId = 10; TableName = 'EXAMPLE_DOC' }
+            [pscustomobject]@{ EnvironmentId = 2; EnvironmentName = 'Shared'; TableId = 10; TableName = 'EXAMPLE_DOC' }
+            [pscustomobject]@{ EnvironmentId = 3; EnvironmentName = 'Empty'; TableId = 20; TableName = 'EMPTY_DOC' }
+            [pscustomobject]@{ EnvironmentId = 4; EnvironmentName = 'Unmapped'; TableId = $null; TableName = '' }
+            return
+        }
+        if ($sql -match 'FROM sys.tables t') {
+            if ($sql -match "N'EXAMPLE_DOC'") {
+                [pscustomobject]@{ TableSchema = 'dbo'; TableName = 'EXAMPLE_DOC'; ObjectId = 10; MatchPriority = 0 }
+                return
+            }
+            [pscustomobject]@{ TableSchema = 'dbo'; TableName = 'EMPTY_DOC'; ObjectId = 20; MatchPriority = 0 }
+            return
+        }
+        if ($sql -match 'FROM sys.columns c') {
+            $n = if ($sql -match 'c.object_id = 10') { 426 } else { 1 }
+            for ($i = 0; $i -lt $n; $i++) {
+                $name = if ($n -eq 1) { 'A]B' }
+                        elseif ($i -eq 0) { 'o_projectno' }
+                        elseif ($i -eq 1) { 'TITLE' }
+                        elseif ($i -eq 2) { 'EXAMPLE_TRIGGER' }
+                        else { "ATTR_$i" }
+                $type = if ($n -gt 1 -and $i -in @(0,2)) { 'int' }
+                        elseif ($n -gt 1 -and $i -eq 3) { 'char' }
+                        elseif ($n -gt 1 -and $i -eq 4) { 'ntext' }
+                        else { 'nvarchar' }
+                $bytes = if ($type -eq 'int') { 4 }
+                         elseif ($type -eq 'char') { 8 }
+                         elseif ($type -eq 'ntext') { 16 }
+                         elseif ($n -gt 1 -and $i -eq 5) { -1 }
+                         else { 200 }
+                [pscustomobject]@{
+                    ColumnId = $i + 1; ColumnName = $name; DataType = $type
+                    Precision = 10; Scale = 0; IsNullable = $true
+                    SqlMaxLengthBytes = $bytes; SqlCollation = 'Latin1_General_100_CI_AS'
+                    IsIdentity = $false; IsComputed = $false; SqlDefaultDefinition = ''
+                }
+            }
+            return
+        }
+        if ($sql -notmatch 'COUNT_BIG\(\*\)') { throw 'Unexpected SQL.' }
+        $empty = $sql.Contains('[dbo].[EMPTY_DOC]')
+        $result = [ordered]@{ TotalRows = $(if ($empty) { 0 } else { 10 }) }
+        foreach ($match in [regex]::Matches($sql, 'AS \[([NBHDFX]C\d{4})\]')) {
+            $alias = $match.Groups[1].Value
+            $value = 0
+            if (-not $empty) {
+                $value = switch ($alias) {
+                    'NC0000' { 0 }
+                    'NC0001' { 2 }
+                    'BC0001' { 1 }
+                    'HC0001' { 1 }
+                    'DC0001' { 1 }
+                    'FC0001' { 2 }
+                    'NC0002' { 0 }
+                    'FC0002' { 4 }
+                    'NC0003' { 9 }
+                    'FC0003' { 1 }
+                    default { if ($alias.StartsWith('N')) { 10 } else { 0 } }
+                }
+            }
+            $result[$alias] = $value
+        }
+        foreach ($match in [regex]::Matches($sql, 'AS \[((?:AL|AW|SB|ML|VL|XL|XW|VW|NW|FW|NM)C\d{4})\]')) {
+            $alias = $match.Groups[1].Value
+            $value = $null
+            if ($alias -match '^(NW|FW|NM)') { $value = 0 }
+            if (-not $empty) {
+                $value = switch ($alias) {
+                    'ALC0001' { 40 }
+                    'AWC0001' { 42 }
+                    'SBC0001' { 84 }
+                    'MLC0001' { 10 }
+                    'VLC0001' { 23.3333 }
+                    'XLC0001' { 40 }
+                    'XWC0001' { 40 }
+                    'VWC0001' { 24 }
+                    'ALC0003' { 8 }
+                    'AWC0003' { 8 }
+                    'SBC0003' { 8 }
+                    'NWC0003' { 1 }
+                    'FWC0003' { 1 }
+                    default { $value }
+                }
+            }
+            $result[$alias] = $value
+        }
+        [pscustomobject]$result
+    }.GetNewClosure()
+
+    $usage = Get-DeploymentEnvironmentSqlUsage -Datasource 'Mock' -Query $query `
+        -ColumnBatchSize 40 -FixedDefaultsByTable @{
+            'dbo.EXAMPLE_DOC' = @{ TITLE = @('XX'); EXAMPLE_TRIGGER = @('0'); ATTR_3 = @('ABCDEFGH') }
+        } -WarningAction SilentlyContinue
+
+    $summary = @($usage.TableSummary | Where-Object TableName -eq 'EXAMPLE_DOC')
+    $empty = @($usage.TableSummary | Where-Object TableName -eq 'EMPTY_DOC')
+    $title = @($usage.ColumnUsage | Where-Object ColumnName -eq 'TITLE')
+    $trigger = @($usage.ColumnUsage | Where-Object ColumnName -eq 'EXAMPLE_TRIGGER')
+
+    if ($summary.Count -ne 1 -or $summary[0].PhysicalColumns -ne 426 -or
+        $summary[0].AttributeColumns -ne 425 -or $summary[0].Batches -ne 11 -or
+        $summary[0].ColumnsWithData -ne 2 -or $summary[0].ColumnsWithoutData -ne 423) {
+        throw 'Mock test failed: 425 attributes / shared backing table / batching.'
+    }
+    if ($title.Count -ne 1 -or $title[0].PopulatedRows -ne 3 -or
+        $title[0].DefaultRows -ne 3 -or $title[0].NonDataRows -ne 7 -or
+        $trigger[0].PopulatedRows -ne 6) { throw 'Mock test failed: category counts.' }
+    if ($title[0].DeclaredWidth -ne 100 -or $title[0].DeclaredTextCapacityBytes -ne 200 -or
+        $title[0].MaxAllRequiredWidth -ne 42 -or $title[0].MaxStoredPayloadBytes -ne 84 -or
+        $title[0].AllValuePeakWidthPercent -ne 42 -or $title[0].MeaningfulPeakWidthPercent -ne 40 -or
+        $title[0].MeaningfulAverageWidthPercent -ne 24 -or
+        $title[0].WidthHeadroom -ne 58 -or $title[0].WidthReview -ne 'LowPeakUtilisation') {
+        throw 'Mock test failed: Unicode width statistics.'
+    }
+    $fixedChar = @($usage.ColumnUsage | Where-Object ColumnName -eq 'ATTR_3')[0]
+    $legacy = @($usage.ColumnUsage | Where-Object ColumnName -eq 'ATTR_4')[0]
+    $longText = @($usage.ColumnUsage | Where-Object ColumnName -eq 'ATTR_5')[0]
+    if ($fixedChar.DeclaredWidth -ne 8 -or $fixedChar.WidthBasis -ne 'FixedPaddingTrimmed' -or
+        $fixedChar.WidthReview -ne 'NearLimit' -or $fixedChar.PopulatedRows -ne 0 -or
+        $fixedChar.RowsAtWidthLimit -ne 1 -or $fixedChar.MeaningfulRowsNearWidthLimit -ne 0 -or
+        $null -ne $legacy.DeclaredWidth -or $null -ne $longText.DeclaredWidth -or
+        $summary[0].ColumnsLowPeakWidthUtilisation -ne 1 -or $summary[0].UnboundedOrLegacyTextColumns -ne 2 -or
+        $summary[0].ColumnsNearWidthLimit -ne 1 -or $summary[0].ColumnsAtWidthLimit -ne 1) {
+        throw 'Mock test failed: fixed-width / legacy text / MAX classification.'
+    }
+    if ($empty.Count -ne 1 -or $empty[0].ColumnsNoRows -ne 1 -or
+        $null -ne $empty[0].MeaningfulCellPercent) { throw 'Mock test failed: empty table.' }
+    if (@($calls | Where-Object { $_.Contains('FROM [dbo].[EXAMPLE_DOC] AS src') }).Count -ne 11) {
+        throw 'Mock test failed: shared backing table was scanned more than once per batch.'
+    }
+    if (-not @($calls | Where-Object { $_.Contains('DATALENGTH(RTRIM(src.[ATTR_3]))') -and $_.Contains('(DATALENGTH(src.[TITLE]) / 2)') }).Count) {
+        throw 'Mock test failed: generated byte-width expressions.'
+    }
+    if (-not @($calls | Where-Object { $_.Contains('src.[A]]B]') }).Count) {
+        throw 'Mock test failed: identifier escaping.'
+    }
+    if ($usage.EnvironmentTables.Count -ne 4 -or $usage.Failures.Count -ne 1 -or
+        $usage.ColumnUsage.Count -ne 427) { throw 'Mock test failed: mapping/failure/column totals.' }
+    if ((Get-EnvUsageSqlLiteralDefault "((N'X''Y'))").Value -ne "X'Y" -or
+        (Get-EnvUsageSqlLiteralDefault '(getdate())').Recognised) { throw 'Mock test failed: default parsing.' }
+    'Mock test passed: 425 attributes plus key, 11 batches, counts, width statistics, shared table, empty table, escaped identifiers and failed mapping.'
+}
+#endregion
 
 function Get-DeploymentFoldersViaSql {
     [CmdletBinding()]
@@ -1089,7 +1930,14 @@ LEFT JOIN dms_ulst ul2 ON ulsm.o_memtype = 3 AND ulsm.o_memberno = ul2.o_usrlstn
 }
 
 function Export-DeploymentDatasource {
-    param([string]$LoginName, [string]$WorkbookPath, [string]$ScratchPath, [string]$ServerName, $ConfigEntry, [switch]$FolderPathsOnly)
+    param(
+        [string]$LoginName, [string]$WorkbookPath, [string]$ScratchPath, [string]$ServerName,
+        $ConfigEntry, [switch]$FolderPathsOnly, [switch]$IncludeEnvironmentUsage,
+        [switch]$IncludeEnvironmentData, [int]$EnvironmentColumnBatchSize = 40,
+        [int]$EnvironmentNearCapacityPercent = 90, [int]$EnvironmentLowUtilisationPercent = 50,
+        [System.Collections.IDictionary]$EnvironmentFixedDefaults = @{},
+        [switch]$IncludeEnvironmentSqlLiteralDefaults
+    )
 
     $ErrorActionPreference = 'Stop'
     $Status = [System.Collections.Generic.List[object]]::new()
@@ -1150,6 +1998,29 @@ function Export-DeploymentDatasource {
                         $RecoveryDirectory = Join-Path (Split-Path -Path $WorkbookPath -Parent) ([IO.Path]::GetFileNameWithoutExtension($WorkbookPath) + '-native')
                         Copy-DeploymentWorksheets -Package $Package -SourcePath $PartPath -Prefix $Prefix -RecoveryDirectory $RecoveryDirectory
                     }
+                }
+
+                if ($IncludeEnvironmentUsage) {
+                    Invoke-DeploymentSection -Status $Status -Name 'Environment SQL usage' -Action {
+                        Export-DeploymentEnvironmentSqlUsage -Package $Package -Datasource $LoginName `
+                            -ColumnBatchSize $EnvironmentColumnBatchSize `
+                            -NearCapacityPercent $EnvironmentNearCapacityPercent `
+                            -LowUtilisationPercent $EnvironmentLowUtilisationPercent `
+                            -FixedDefaultsByTable $EnvironmentFixedDefaults `
+                            -IncludeSqlLiteralDefaults:$IncludeEnvironmentSqlLiteralDefaults
+                    }
+                }
+                else {
+                    $Status.Add([pscustomobject]@{ Section = 'Environment SQL usage'; Status = 'Skipped'; Detail = 'Not requested: use -IncludeEnvironmentUsage.' })
+                }
+
+                if ($IncludeEnvironmentData) {
+                    Invoke-DeploymentSection -Status $Status -Name 'Environment raw data' -Action {
+                        Export-EnvironmentUsage -Package $Package -WorkbookPath $WorkbookPath
+                    }
+                }
+                else {
+                    $Status.Add([pscustomobject]@{ Section = 'Environment raw data'; Status = 'Skipped'; Detail = 'Not requested: raw data requires -IncludeEnvironmentData.' })
                 }
 
                 Invoke-DeploymentSection -Status $Status -Name 'Applications' -Action {
@@ -1658,6 +2529,17 @@ function Export-DeploymentDatasource {
 }
 
 #region Export all datasources registered on the selected ProjectWise host
+if ($TestEnvironmentUsage) {
+    Test-DeploymentEnvironmentSqlUsage
+    return
+}
+if ($IncludeEnvironmentUsage -and $EnvironmentLowUtilisationPercent -ge $EnvironmentNearCapacityPercent) {
+    throw 'EnvironmentLowUtilisationPercent must be less than EnvironmentNearCapacityPercent.'
+}
+if (-not $IncludeEnvironmentUsage -and ($EnvironmentFixedDefaultsByDatasource.Count -gt 0 -or $IncludeEnvironmentSqlLiteralDefaults)) {
+    throw 'Environment default options require -IncludeEnvironmentUsage.'
+}
+
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
     throw "This script requires Windows PowerShell 5.1 (powershell.exe). Current host is $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)."
 }
@@ -1668,6 +2550,23 @@ Write-Step "Reading datasource configuration entries from $ConfigServerName..." 
 $DatasourceConfigEntries = @(PWPS_DAB\Get-PWDSConfigEntry -Server $ConfigServerName -ErrorAction Stop)
 if ($DatasourceConfigEntries.Count -eq 0) {
     throw "PWPS_Cloud returned no datasource configuration entries for '$ConfigServerName'."
+}
+
+# Verify explicit fixed-default policy keys against discovered login names, so a
+# table name reused on another datasource cannot accidentally inherit a policy.
+if ($IncludeEnvironmentUsage -and $EnvironmentFixedDefaultsByDatasource.Count -gt 0) {
+    $AvailableLoginNames = @($DatasourceConfigEntries | ForEach-Object {
+        $DatasourceName = if ($_.Name) { $_.Name } else { $_.DBID }
+        "${ConfigServerName}:$DatasourceName"
+    })
+    foreach ($PolicyDatasource in $EnvironmentFixedDefaultsByDatasource.Keys) {
+        if ([string]$PolicyDatasource -notin $AvailableLoginNames) {
+            throw "Environment fixed-default policy refers to a datasource not discovered on this host: '$PolicyDatasource'."
+        }
+        if ($EnvironmentFixedDefaultsByDatasource[$PolicyDatasource] -isnot [System.Collections.IDictionary]) {
+            throw "Environment fixed-default policy for '$PolicyDatasource' must be a schema.table-to-attribute dictionary."
+        }
+    }
 }
 
 $IndexPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
@@ -1696,7 +2595,21 @@ for ($Index = 0; $Index -lt $DatasourceConfigEntries.Count; $Index++) {
     try {
         if ([string]::IsNullOrWhiteSpace($Name)) { throw 'The configuration entry has no datasource name or DBID.' }
         $null = New-Item -Path $ScratchPath -ItemType Directory -ErrorAction Stop
-        $Sections = @(Export-DeploymentDatasource -LoginName $LoginName -WorkbookPath $WorkbookPath -ScratchPath $ScratchPath -ServerName $ConfigServerName -ConfigEntry $Entry -FolderPathsOnly:$FolderPathsOnly)
+        $DatasourceFixedDefaults = @{}
+        if ($IncludeEnvironmentUsage -and $EnvironmentFixedDefaultsByDatasource.Contains($LoginName)) {
+            $DatasourceFixedDefaults = $EnvironmentFixedDefaultsByDatasource[$LoginName]
+        }
+        $DatasourceExportParameters = @{
+            LoginName = $LoginName; WorkbookPath = $WorkbookPath; ScratchPath = $ScratchPath
+            ServerName = $ConfigServerName; ConfigEntry = $Entry; FolderPathsOnly = $FolderPathsOnly
+            IncludeEnvironmentUsage = $IncludeEnvironmentUsage; IncludeEnvironmentData = $IncludeEnvironmentData
+            EnvironmentColumnBatchSize = $EnvironmentColumnBatchSize
+            EnvironmentNearCapacityPercent = $EnvironmentNearCapacityPercent
+            EnvironmentLowUtilisationPercent = $EnvironmentLowUtilisationPercent
+            EnvironmentFixedDefaults = $DatasourceFixedDefaults
+            IncludeEnvironmentSqlLiteralDefaults = $IncludeEnvironmentSqlLiteralDefaults
+        }
+        $Sections = @(Export-DeploymentDatasource @DatasourceExportParameters)
         $SummaryRow.Workbook = Join-Path $RunName $FileName
         $FailedSections = @($Sections | Where-Object Status -eq 'Failed')
         if ($FailedSections.Count) {
